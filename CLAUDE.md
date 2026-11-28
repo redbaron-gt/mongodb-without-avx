@@ -11,14 +11,15 @@ The Dockerfile validates the version and rejects non-8.0.x values.
 ## Repository Structure
 - `Dockerfile` — main build (Bazel, MongoDB 8.0.x)
 - `CLAUDE.md` — this file (build system notes for AI assistants)
+- `smoke-test.js` — mongosh functional test (`PHASE=verify` after a restart)
 
 ## Build Command
 ```bash
 # Simple build (auto-detect CPU count)
-docker build --progress=plain -t mongo-wo-avx:8.0.19 .
+docker build --progress=plain -t mongo-wo-avx:8.0.38 .
 
 # With explicit job count (recommended: leave 1 core free)
-docker build --build-arg NUM_JOBS=11 --progress=plain -t mongo-wo-avx:8.0.19 .
+docker build --build-arg NUM_JOBS=11 --progress=plain -t mongo-wo-avx:8.0.38 .
 
 # Different MongoDB version
 docker build --build-arg MONGO_VERSION=8.0.18 --progress=plain -t mongo-wo-avx:8.0.18 .
@@ -38,8 +39,10 @@ are also needed.
 
 ### 2. mozjs (`BUILD.bazel` + `SIMD_avx2.cpp`)
 Removes `-mavx2` from `PLATFORM_COPTS` and `select()` blocks.
-Replaces `SIMD_avx2.cpp` with stub implementations returning `nullptr`.
-The AVX2 SIMD functions are only called after a runtime CPU check, so stubs are safe.
+Replaces `SIMD_avx2.cpp` with stub implementations returning `nullptr`, and
+patches `SIMD.cpp` so `SupportsAVX2()` always returns `false`. Without that second
+patch the stubs WOULD be called on AVX2-capable CPUs, making JS string search
+(`$where`, `$function`) silently return "not found".
 
 ### 3. CRoaring (`BUILD.bazel`)
 Adds `-DROARING_DISABLE_X64` to disable AVX2/AVX512 intrinsics.
@@ -63,6 +66,13 @@ If upgrading version, re-check `src/BUILD.bazel` for new enterprise paths.
 ### 6. Toolchain Include Path (`mongo_toolchain_flags_v4.bzl`)
 Adds `/src` to `COMMON_BUILTIN_INCLUDE_DIRECTORIES` to fix absolute path
 inclusion errors when building in Docker with `WORKDIR /src`.
+Since 8.0.3x the list starts `= OPENSSL_INCLUDE_DIRS + [`, so the sed anchors on
+its first entry (`"/usr/include/openssl",`) instead of the `= [` opener.
+
+### Patch verification
+Every patch step (and the libstdc++ swap) greps/asserts its result and fails the
+build if it did not apply — a silent sed no-op is the main risk when bumping
+the 8.0.x patch version.
 
 ### 7. Build Environment
 - `--action_env=LD_PRELOAD=...libstdc++.so.6` — forces system libstdc++ during build
@@ -84,10 +94,10 @@ Use `find -L` and `cp -L` to follow Bazel's symlinks into `~/.cache/bazel`.
 ## Checking for AVX in Built Binary
 ```bash
 # Check the embedded report
-docker run --rm --entrypoint cat mongo-wo-avx:8.0.19 /avx_report.txt
+docker run --rm --entrypoint cat mongo-wo-avx:8.0.38 /avx_report.txt
 
 # Full scan (requires binutils)
-docker run --rm --entrypoint bash --user root mongo-wo-avx:8.0.19 -c \
+docker run --rm --entrypoint bash --user root mongo-wo-avx:8.0.38 -c \
     "apt-get update -qq && apt-get install -yqq binutils > /dev/null 2>&1 && \
      echo 'ymm:' && objdump -d /usr/local/bin/mongod | grep -cE '%ymm' && \
      echo 'vex-xmm:' && objdump -d /usr/local/bin/mongod | grep -cP '\tv[a-z].*%xmm'"

@@ -22,7 +22,7 @@ RUN apt-get update -y && apt-get install -y --no-install-recommends \
         openjdk-17-jdk \
     && rm -rf /var/lib/apt/lists/*
 
-ARG MONGO_VERSION=8.0.19
+ARG MONGO_VERSION=8.0.38
 
 # This Dockerfile only supports MongoDB 8.0.x (Bazel build system, toolchain v4)
 RUN echo "${MONGO_VERSION}" | grep -qE '^8\.0\.[0-9]+$' || \
@@ -42,7 +42,10 @@ WORKDIR /src
 RUN sed -i \
         -e 's/-march=sandybridge/-march=x86-64-v2/g' \
         -e 's/-mprefer-vector-width=128/-mno-avx -mno-avx2/g' \
-        bazel/toolchains/cc/mongo_linux/mongo_compiler_flags.bzl
+        bazel/toolchains/cc/mongo_linux/mongo_compiler_flags.bzl && \
+    grep -q -- '-march=x86-64-v2' bazel/toolchains/cc/mongo_linux/mongo_compiler_flags.bzl && \
+    ! grep -q -- 'sandybridge"' bazel/toolchains/cc/mongo_linux/mongo_compiler_flags.bzl || \
+    { echo "PATCH 1 FAILED"; exit 1; }
 
 # 2. mozjs: remove -mavx2 flags and stub out AVX2 SIMD functions
 RUN python3 - << 'PATCHEOF'
@@ -71,18 +74,39 @@ const uint32_t* memchr32AVX2(const uint32_t* p, uint32_t v, size_t n) { return n
 const uint64_t* memchr64AVX2(const uint64_t* p, uint64_t v, size_t n) { return nullptr; }
 }}
 """)
+
+# [8.0.38] Never dispatch to the AVX2 stubs, even on AVX2-capable CPUs:
+# otherwise JS string search would silently return "not found" there.
+simd = "src/third_party/mozjs/extract/mozglue/misc/SIMD.cpp"
+with open(simd) as f:
+    s = f.read()
+old = "bool SupportsAVX2() { return supports_avx2(); }"
+assert old in s, "PATCH 2b FAILED: SupportsAVX2 not found"
+s = s.replace(old, "bool SupportsAVX2() { return false; }")
+with open(simd, "w") as f:
+    f.write(s)
+
+assert '"-mavx2"] if arch' not in txt, "PATCH 2 FAILED: PLATFORM_COPTS still adds -mavx2"
+assert ': ["-mavx2"]' not in txt, "PATCH 2 FAILED: select() still adds -mavx2"
+assert '"-mavx2"] if False' in txt, "PATCH 2 FAILED: PLATFORM_COPTS replacement not applied"
+print("mozjs patches OK")
 PATCHEOF
 
 # 3. CRoaring: disable AVX2/AVX512 intrinsics (uses __attribute__((target("avx2")))
 #    which bypasses -mno-avx2, so we must define ROARING_DISABLE_X64)
 RUN sed -i 's/mongo_cc_library(/mongo_cc_library(\n    copts = ["-DROARING_DISABLE_X64"],/' \
-        src/third_party/croaring/BUILD.bazel
+        src/third_party/croaring/BUILD.bazel && \
+    grep -q 'ROARING_DISABLE_X64' src/third_party/croaring/BUILD.bazel || \
+    { echo "PATCH 3 FAILED"; exit 1; }
 
 # === BUILD SYSTEM PATCHES ===
 
 # 4. Toolchain: add /src to builtin include dirs (fixes absolute path inclusion error in Docker)
-RUN sed -i 's|COMMON_BUILTIN_INCLUDE_DIRECTORIES = \[|COMMON_BUILTIN_INCLUDE_DIRECTORIES = [\n    "/src",|' \
-        bazel/toolchains/cc/mongo_linux/mongo_toolchain_flags_v4.bzl
+#    [8.0.38] the list now starts "= OPENSSL_INCLUDE_DIRS + [", so anchor on its first entry.
+RUN sed -i '0,/"\/usr\/include\/openssl",/s||"/src",\n    "/usr/include/openssl",|' \
+        bazel/toolchains/cc/mongo_linux/mongo_toolchain_flags_v4.bzl && \
+    grep -q '"/src",' bazel/toolchains/cc/mongo_linux/mongo_toolchain_flags_v4.bzl || \
+    { echo "PATCH 4 FAILED"; exit 1; }
 
 # 5. Enterprise stubs: create empty BUILD files for enterprise packages referenced by community build
 RUN python3 - << 'STUBEOF'
@@ -179,6 +203,9 @@ RUN export GIT_PYTHON_REFRESH=quiet && \
         ln -sf /usr/lib/x86_64-linux-gnu/libstdc++.so.6 "$dir/libstdc++.so"; \
         echo "Patched: $dir"; \
     done && \
+    { [ -n "$(find /root/.cache/bazel -path '*/mongo_toolchain_v4/stow/gcc-v4/*' -name 'libstdc++.so' -lname '/usr/lib/x86_64-linux-gnu/libstdc++.so.6')" ] && \
+      [ -z "$(find /root/.cache/bazel -path '*/mongo_toolchain_v4/stow/gcc-v4/*' -name 'libstdc++.a')" ] || \
+      { echo "LIBSTDC++ PATCH FAILED: toolchain libstdc++ not replaced"; exit 1; }; } && \
     echo "=== Building with ${RESOLVED_JOBS} job(s) ===" && \
     bazel build \
         --config=opt \
@@ -221,6 +248,10 @@ RUN mkdir -p /binaries && \
 
 # === Final image ===
 FROM debian:12-slim
+
+LABEL org.opencontainers.image.source="https://github.com/redbaron-gt/mongodb-without-avx" \
+      org.opencontainers.image.description="MongoDB 8.0.x built without AVX/AVX2/AVX512 instructions" \
+      org.opencontainers.image.licenses="SSPL-1.0"
 
 ARG MONGOSH_VERSION=2.8.1
 ARG MONGO_TOOLS_VERSION=100.15.0
